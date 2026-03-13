@@ -1,0 +1,163 @@
+using UnityEngine;
+using System;
+using System.Collections;
+
+public class WeaponController : MonoBehaviour
+{
+    private AmmoManager _ammoManager;
+    private Weapon _weapon;
+
+    private bool _isAutoFire           => _weapon.Data.isAutoFire;
+    private float _fireRate            => _weapon.Data.fireRate;
+    private float _lastShotReloadDelay => _weapon.Data.lastShotReloadDelay;
+    private float _drawDuration        => _weapon.Data.drawDuration;
+    private float _inspectDuration     => _weapon.Data.inspectDuration;
+
+    public event Action OnFire;
+    public event Action OnReloadTriggered;
+    public event Action OnInspect;
+    public event Action OnDraw;
+
+    private float _nextFireTime = 0f;
+    private float _autoReloadDelay = 0f;
+    private bool _isInspecting = false;
+    private bool _isReady = false;
+    private Coroutine _inspectCoroutine;
+
+    void Awake()
+    {
+        _ammoManager = GetComponent<AmmoManager>();
+        _weapon = GetComponent<Weapon>();
+
+        if (_weapon == null || _weapon.Data == null)
+        {
+            Debug.LogError($"[WeaponController] Thiếu WeaponData trên {gameObject.name} — disabled!");
+            enabled = false;
+            return;
+        }
+    }
+
+    void OnEnable()
+    {
+        _isReady = false;
+        _isInspecting = false;
+        _inspectCoroutine = null;
+        StartCoroutine(DrawCoroutine());
+    }
+
+    void OnDisable()
+    {
+        StopAllCoroutines();
+        _inspectCoroutine = null;
+        _isInspecting = false;
+        _isReady = false;
+    }
+
+    void Update()
+    {
+        if (!_isReady) return;
+
+        HandleFireInput();
+        HandleReloadInput();
+        HandleInspectInput();
+        HandleAutoReload();
+    }
+
+    private IEnumerator DrawCoroutine()
+    {
+        OnDraw?.Invoke();
+        yield return new WaitForSeconds(_drawDuration);
+        _isReady = true;
+    }
+
+    private void HandleFireInput()
+    {
+        bool firePressed = _isAutoFire
+            ? Input.GetMouseButton(0)
+            : Input.GetMouseButtonDown(0);
+
+        if (!firePressed) return;
+        if (Time.time < _nextFireTime) return;
+
+        TryFire();
+    }
+
+    private void HandleReloadInput()
+    {
+        if (Input.GetKeyDown(KeyCode.R))
+            TriggerReload();
+    }
+
+    private void HandleInspectInput()
+    {
+        if (_ammoManager != null && _ammoManager.IsReloading) return;
+        if (_isInspecting) return;
+
+        if (Input.GetKeyDown(KeyCode.F))
+            _inspectCoroutine = StartCoroutine(InspectCoroutine());
+    }
+
+    private void HandleAutoReload()
+    {
+        if (_ammoManager == null) return;
+        if (_ammoManager.IsReloading) return;
+        if (_ammoManager.CanFire()) return;
+        if (Input.GetMouseButton(0)) return;
+        if (!HasReserveAmmo()) return;
+        if (Time.time < _autoReloadDelay) return;
+
+        TriggerReload();
+    }
+
+    private IEnumerator InspectCoroutine()
+    {
+        _isInspecting = true;
+        OnInspect?.Invoke();
+
+        yield return new WaitForSeconds(_inspectDuration);
+
+        _isInspecting = false;
+        _inspectCoroutine = null;
+    }
+
+    private void StopInspect()
+    {
+        if (_inspectCoroutine == null) return;
+        StopCoroutine(_inspectCoroutine);
+        _inspectCoroutine = null;
+        _isInspecting = false;
+    }
+
+    private bool HasReserveAmmo()
+    {
+        if (_ammoManager == null) return true;
+        return _ammoManager.CurrentReserve > 0;
+    }
+
+    public void TryFire()
+    {
+        if (_ammoManager != null && _ammoManager.IsReloading) return;
+        if (_ammoManager != null && !_ammoManager.CanFire()) return;
+
+        StopInspect();
+
+        bool consumed = _ammoManager == null || _ammoManager.TryUseAmmo(1);
+        if (!consumed) return;
+
+        _nextFireTime = Time.time + _fireRate;
+        _autoReloadDelay = Time.time + _lastShotReloadDelay;
+        OnFire?.Invoke();
+    }
+
+    public void TriggerReload()
+    {
+        if (_ammoManager != null && _ammoManager.IsReloading) return;
+        if (_ammoManager != null && _ammoManager.CurrentMagazine == _ammoManager.MagazineSize) return;
+        if (!HasReserveAmmo()) return;
+
+        StopInspect();
+
+        _ammoManager?.TriggerReload();
+        OnReloadTriggered?.Invoke();
+    }
+}

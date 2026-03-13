@@ -1,0 +1,299 @@
+using System;
+using UnityEngine;
+using System.Collections;
+using System.Collections.Generic;
+using System.Linq;
+
+public class WeaponSwitcher : MonoBehaviour
+{
+    public static event Action OnWeaponSwitched;
+
+    [Header("Setup")]
+    public Transform weaponHolder;
+    
+    [Header("Arm Model")]
+    public Animator armAnimator;
+
+    private Dictionary<int, GameObject> slots = new Dictionary<int, GameObject>();
+    private int currentSlot = -1;
+    private RuntimeAnimatorController defaultArmController;
+
+    void Start()
+    {
+        if (weaponHolder == null) weaponHolder = transform;
+        
+        if (armAnimator != null)
+            defaultArmController = armAnimator.runtimeAnimatorController;
+
+        if (weaponHolder.GetComponent<WeaponHolderWatcher>() == null)
+            weaponHolder.gameObject.AddComponent<WeaponHolderWatcher>();
+
+        RebuildSlots();
+        EquipBestAvailable();
+    }
+
+    void Update()
+    {
+        if (Input.GetKeyDown(KeyCode.Alpha1)) TrySwitchToSlot(1); // Rifle
+        if (Input.GetKeyDown(KeyCode.Alpha2)) TrySwitchToSlot(2); // Pistol
+        if (Input.GetKeyDown(KeyCode.Alpha3)) TrySwitchToSlot(3); // Knife
+    }
+
+    public void OnHolderChanged()
+    {
+        var allWeapons = weaponHolder.GetComponentsInChildren<WeaponType>(true).ToList();
+
+        // Xử lý duplicate - nếu cùng slot thì giữ cái mới nhất, destroy cái cũ
+        var grouped = allWeapons.GroupBy(w => w.SlotIndex);
+        bool currentSlotAffected = false;
+        
+        foreach (var group in grouped)
+        {
+            var list = group.ToList();
+            if (list.Count <= 1) continue;
+
+            // Kiểm tra xem slot hiện tại có bị ảnh hưởng không
+            if (currentSlot == group.Key)
+                currentSlotAffected = true;
+
+            // Giữ lại cái mới nhất
+            GameObject newest = list[list.Count - 1].gameObject;
+            
+            // QUAN TRỌNG: Set active state dựa trên currentSlot
+            if (group.Key == currentSlot)
+            {
+                // Nếu là slot đang cầm, bật cái mới
+                newest.SetActive(true);
+                Debug.Log($"[Switch] Slot {group.Key} đang cầm, bật vũ khí mới: {newest.name}");
+            }
+            else
+            {
+                // Nếu không phải slot đang cầm, tắt cái mới
+                newest.SetActive(false);
+                Debug.Log($"[Switch] Slot {group.Key} không cầm, tắt vũ khí mới: {newest.name}");
+            }
+            
+            // Cập nhật slots dictionary TRƯỚC khi destroy
+            slots[group.Key] = newest;
+            
+            // Destroy các cái cũ
+            for (int i = 0; i < list.Count - 1; i++)
+            {
+                Debug.Log($"[Switch] Destroy duplicate slot {group.Key}: {list[i].name}");
+                Destroy(list[i].gameObject);
+            }
+        }
+
+        // Nếu slot hiện tại bị ảnh hưởng, cập nhật animator
+        if (currentSlotAffected && slots.ContainsKey(currentSlot))
+        {
+            WeaponType weaponType = slots[currentSlot].GetComponent<WeaponType>();
+            if (armAnimator != null && weaponType != null && weaponType.weaponAnimatorController != null)
+            {
+                armAnimator.runtimeAnimatorController = weaponType.weaponAnimatorController;
+                Debug.Log($"[Switch] Cập nhật Animator từ vũ khí mới cho slot {currentSlot}");
+            }
+            StartCoroutine(NotifyAfterEnable());
+        }
+
+        // Scan slot mới và slot mất
+        var found = new Dictionary<int, GameObject>();
+        foreach (var wt in weaponHolder.GetComponentsInChildren<WeaponType>(true))
+        {
+            if (!found.ContainsKey(wt.SlotIndex))
+                found[wt.SlotIndex] = wt.gameObject;
+        }
+
+        bool hadChange = false;
+        int highestNewSlotPriority = -1;
+
+        // Xử lý slot mới (không phải duplicate)
+        foreach (var kvp in found)
+        {
+            if (!slots.ContainsKey(kvp.Key))
+            {
+                slots[kvp.Key] = kvp.Value;
+                
+                // QUAN TRỌNG: Slot mới LUÔN bắt đầu ở trạng thái tắt
+                kvp.Value.SetActive(false);
+                hadChange = true;
+
+                var wt = kvp.Value.GetComponent<WeaponType>();
+                if (wt != null && wt.Priority > highestNewSlotPriority)
+                    highestNewSlotPriority = wt.Priority;
+
+                Debug.Log($"[Switch] Slot {kvp.Key} mới: {kvp.Value.name} (đã tắt)");
+            }
+        }
+
+        // Xử lý slot bị mất
+        var lost = slots.Keys.Where(k => !found.ContainsKey(k)).ToList();
+        foreach (int k in lost)
+        {
+            slots.Remove(k);
+            hadChange = true;
+            Debug.Log($"[Switch] Slot {k} bị xóa.");
+
+            if (currentSlot == k)
+            {
+                currentSlot = -1;
+                SwitchToBestRemaining();
+                return;
+            }
+        }
+
+        if (!hadChange && !grouped.Any(g => g.Count() > 1)) return;
+
+        // Auto-upgrade
+        if (highestNewSlotPriority > GetPriority(currentSlot))
+        {
+            int upgradeSlot = slots
+                .Where(kvp => {
+                    var wt = kvp.Value?.GetComponent<WeaponType>();
+                    return wt != null && wt.Priority == highestNewSlotPriority;
+                })
+                .Select(kvp => kvp.Key)
+                .FirstOrDefault();
+
+            if (upgradeSlot != 0)
+            {
+                Debug.Log($"[Switch] Auto-upgrade → slot {upgradeSlot}");
+                TrySwitchToSlot(upgradeSlot);
+            }
+        }
+    }
+
+    void RebuildSlots()
+    {
+        var allWeapons = weaponHolder.GetComponentsInChildren<WeaponType>(true).ToList();
+        var grouped = allWeapons.GroupBy(w => w.SlotIndex);
+        foreach (var group in grouped)
+        {
+            var list = group.ToList();
+            for (int i = 0; i < list.Count - 1; i++)
+                Destroy(list[i].gameObject);
+        }
+
+        slots.Clear();
+        currentSlot = -1;
+
+        foreach (var wt in weaponHolder.GetComponentsInChildren<WeaponType>(true))
+        {
+            if (!slots.ContainsKey(wt.SlotIndex))
+            {
+                slots[wt.SlotIndex] = wt.gameObject;
+                wt.gameObject.SetActive(false); // LUÔN tắt khi rebuild
+            }
+        }
+    }
+
+    void TrySwitchToSlot(int slotIndex)
+    {
+        if (!slots.ContainsKey(slotIndex))
+        {
+            Debug.Log($"[Switch] Slot {slotIndex} trống.");
+            
+            if (slots.Count == 0 && armAnimator != null)
+            {
+                armAnimator.runtimeAnimatorController = defaultArmController;
+                Debug.Log("[Switch] Reset arm về animator mặc định");
+            }
+            return;
+        }
+
+        if (currentSlot == slotIndex) return;
+
+        // Tắt vũ khí cũ
+        if (currentSlot != -1 && slots.TryGetValue(currentSlot, out var old) && old != null)
+        {
+            old.SetActive(false);
+            Debug.Log($"[Switch] Tắt slot {currentSlot}: {old.name}");
+        }
+
+        // Bật vũ khí mới
+        GameObject newWeapon = slots[slotIndex];
+        newWeapon.SetActive(true);
+        Debug.Log($"[Switch] Bật slot {slotIndex}: {newWeapon.name}");
+        
+        // Cập nhật animator cho arm
+        WeaponType weaponType = newWeapon.GetComponent<WeaponType>();
+        if (armAnimator != null && weaponType != null && weaponType.weaponAnimatorController != null)
+        {
+            armAnimator.runtimeAnimatorController = weaponType.weaponAnimatorController;
+            Debug.Log($"[Switch] Gán Animator từ {newWeapon.name} cho arm");
+        }
+        
+        currentSlot = slotIndex;
+        OnWeaponSwitched?.Invoke();
+    }
+
+    void SwitchToBestRemaining()
+    {
+        if (slots.Count == 0)
+        {
+            if (armAnimator != null)
+                armAnimator.runtimeAnimatorController = defaultArmController;
+            return;
+        }
+        
+        int best = FindBestSlot();
+        if (best == -1) return;
+
+        slots[best].SetActive(true);
+        currentSlot = best;
+        
+        WeaponType weaponType = slots[best].GetComponent<WeaponType>();
+        if (armAnimator != null && weaponType != null && weaponType.weaponAnimatorController != null)
+        {
+            armAnimator.runtimeAnimatorController = weaponType.weaponAnimatorController;
+        }
+        
+        OnWeaponSwitched?.Invoke();
+        Debug.Log($"[Switch] Fallback → slot {best}: {slots[best].name}");
+    }
+
+    int FindBestSlot()
+    {
+        if (slots.Count == 0) return -1;
+        
+        return slots
+            .OrderByDescending(kvp => {
+                var wt = kvp.Value?.GetComponent<WeaponType>();
+                return wt != null ? wt.Priority : 0;
+            })
+            .First().Key;
+    }
+
+    int GetPriority(int slotIndex)
+    {
+        if (slotIndex == -1 || !slots.ContainsKey(slotIndex)) return 0;
+        var wt = slots[slotIndex]?.GetComponent<WeaponType>();
+        return wt != null ? wt.Priority : 0;
+    }
+
+    void EquipBestAvailable()
+    {
+        int best = FindBestSlot();
+        if (best != -1) 
+        {
+            slots[best].SetActive(true);
+            currentSlot = best;
+            
+            WeaponType weaponType = slots[best].GetComponent<WeaponType>();
+            if (armAnimator != null && weaponType != null && weaponType.weaponAnimatorController != null)
+            {
+                armAnimator.runtimeAnimatorController = weaponType.weaponAnimatorController;
+            }
+            
+            OnWeaponSwitched?.Invoke();
+        }
+    }
+
+    public void ForceRefresh() => OnHolderChanged();
+    
+    IEnumerator NotifyAfterEnable()
+    {
+        yield return null;
+        OnWeaponSwitched?.Invoke();
+    }
+}

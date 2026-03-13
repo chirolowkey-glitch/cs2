@@ -1,0 +1,129 @@
+using UnityEngine;
+
+[RequireComponent(typeof(CharacterController))]
+public class PlayerMovement : MonoBehaviour
+{
+    [Header("=== Speed ===")]
+    public float moveSpeed = 7f;
+
+    [Range(0.1f, 1f)] public float walkSpeedMultiplier = 0.5f;
+    [Range(0.1f, 1f)] public float crouchSpeedMultiplier = 0.4f;
+
+    [Header("=== Momentum ===")]
+    public float acceleration = 15f;
+    public float deceleration = 8f;
+
+    [Tooltip("Lực tạt A/D khi trên không - thấp = ít steering hơn")]
+    [Range(0f, 1f)]
+    public float airSteering = 0.15f;
+
+    [Header("=== Jump ===")]
+    public float jumpHeight = 1.5f;
+    public float gravity = -20f;
+
+    [Header("=== Crouch ===")]
+    public float standHeight = 2f;
+    public float crouchHeight = 1f;
+    public float crouchTransitionSpeed = 10f;
+
+    private CharacterController cc;
+    private Vector2 localVelocity;   // X = strafe, Y = forward (local space)
+    private float verticalVelocity;
+    private bool isCrouching;
+
+    void Awake()
+    {
+        cc = GetComponent<CharacterController>();
+        cc.height = standHeight;
+        cc.center = new Vector3(0f, standHeight / 2f, 0f);
+    }
+
+    void Update()
+    {
+        HandleCrouch();
+        HandleGravityAndJump(); // chạy trước để isGrounded + clamp đúng frame
+        HandleMovement();
+
+        Vector3 worldHorizontal = transform.TransformDirection(new Vector3(localVelocity.x, 0f, localVelocity.y));
+        CollisionFlags flags = cc.Move((worldHorizontal + Vector3.up * verticalVelocity) * Time.deltaTime);
+        if ((flags & CollisionFlags.Above) != 0 && verticalVelocity > 0f)
+            verticalVelocity = 0f;
+    }
+
+    void HandleMovement()
+    {
+        Vector2 input = new Vector2(
+            Input.GetAxisRaw("Horizontal"),
+            Input.GetAxisRaw("Vertical")
+        );
+
+        float speed = moveSpeed;
+        if (Input.GetKey(KeyCode.LeftShift)) speed *= walkSpeedMultiplier;
+        if (isCrouching && cc.isGrounded)  speed *= crouchSpeedMultiplier;
+
+        if (cc.isGrounded)
+        {
+            Vector2 targetLocal = input.magnitude > 1f ? input.normalized * speed : input * speed;
+            float accel = input.magnitude > 0.01f ? acceleration : deceleration;
+            localVelocity = Vector2.MoveTowards(localVelocity, targetLocal, accel * Time.deltaTime);
+        }
+        else
+        {
+            // Trên không: WASD full control, nhưng không auto-decel
+            float airAccel = acceleration * airSteering;
+
+            if (input.magnitude > 0.01f)
+            {
+                // Có input → steer về hướng muốn đi
+                localVelocity.x = Mathf.MoveTowards(localVelocity.x, input.x * speed, airAccel * Time.deltaTime);
+                localVelocity.y = Mathf.MoveTowards(localVelocity.y, input.y * speed, airAccel * Time.deltaTime);
+            }
+            // Không input → giữ nguyên đà, không decel
+
+            // Cap tốc độ tối đa
+            if (localVelocity.magnitude > speed * 1.5f)
+                localVelocity = localVelocity.normalized * speed * 1.5f;
+        }
+    }
+
+    void HandleGravityAndJump()
+    {
+        if (cc.isGrounded)
+        {
+            if (verticalVelocity < -2f) verticalVelocity = -2f;
+
+            // Đáp đất → clamp tốc độ về moveSpeed, xóa đà dư từ trên không
+            if (localVelocity.magnitude > moveSpeed)
+                localVelocity = localVelocity.normalized * moveSpeed;
+
+            if (Input.GetKeyDown(KeyCode.Space))
+                verticalVelocity = Mathf.Sqrt(jumpHeight * -2f * gravity);
+        }
+
+        verticalVelocity += gravity * Time.deltaTime;
+    }
+
+    void HandleCrouch()
+    {
+        bool ctrlHeld = Input.GetKey(KeyCode.LeftControl);
+
+        if (ctrlHeld)
+        {
+            isCrouching = true;
+        }
+        else if (isCrouching)
+        {
+            Vector3 top = transform.position + Vector3.up * (standHeight - 0.1f);
+            if (!Physics.CheckSphere(top, cc.radius * 0.9f))
+                isCrouching = false;
+        }
+
+        float targetHeight = isCrouching ? crouchHeight : standHeight;
+        cc.height = Mathf.Lerp(cc.height, targetHeight, crouchTransitionSpeed * Time.deltaTime);
+        cc.center = new Vector3(0f, cc.height / 2f, 0f);
+    }
+
+    public bool IsCrouching => isCrouching;
+    public bool IsGrounded => cc.isGrounded;
+    public float HorizontalSpeed => localVelocity.magnitude;
+}

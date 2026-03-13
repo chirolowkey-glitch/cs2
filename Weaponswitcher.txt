@@ -1,0 +1,203 @@
+using UnityEngine;
+using System.Collections.Generic;
+using System.Linq;
+
+public class WeaponSwitcher : MonoBehaviour
+{
+    [Header("Setup")]
+    public Transform weaponHolder;
+
+    private Dictionary<int, GameObject> slots = new Dictionary<int, GameObject>();
+    private int currentSlot = -1;
+
+    void Start()
+    {
+        if (weaponHolder == null) weaponHolder = transform;
+
+        if (weaponHolder.GetComponent<WeaponHolderWatcher>() == null)
+            weaponHolder.gameObject.AddComponent<WeaponHolderWatcher>();
+
+        RebuildSlots();
+        EquipBestAvailable();
+    }
+
+    void Update()
+    {
+        if (Input.GetKeyDown(KeyCode.Alpha1)) TrySwitchToSlot(1);
+        if (Input.GetKeyDown(KeyCode.Alpha2)) TrySwitchToSlot(2);
+        if (Input.GetKeyDown(KeyCode.Alpha3)) TrySwitchToSlot(3);
+    }
+
+    public void OnHolderChanged()
+    {
+        var allWeapons = weaponHolder.GetComponentsInChildren<WeaponType>(true).ToList();
+
+        // Bước 2: xử lý duplicate - đọc state TRƯỚC, destroy SAU
+        var grouped = allWeapons.GroupBy(w => w.SlotIndex);
+        foreach (var group in grouped)
+        {
+            var list = group.ToList();
+            if (list.Count <= 1) continue;
+
+            bool wasActive = slots.ContainsKey(group.Key)
+                             && slots[group.Key] != null
+                             && slots[group.Key].activeSelf;
+
+            GameObject newest = list[list.Count - 1].gameObject;
+            newest.SetActive(wasActive);
+
+            for (int i = 0; i < list.Count - 1; i++)
+            {
+                Debug.Log($"[Switch] Destroy duplicate slot {group.Key}: {list[i].name}");
+                Destroy(list[i].gameObject);
+            }
+
+            slots[group.Key] = newest;
+        }
+
+        // Bước 3: scan slot mới và slot mất
+        var found = new Dictionary<int, GameObject>();
+        foreach (var wt in weaponHolder.GetComponentsInChildren<WeaponType>(true))
+        {
+            if (!found.ContainsKey(wt.SlotIndex))
+                found[wt.SlotIndex] = wt.gameObject;
+        }
+
+        bool hadChange = false;
+        int highestNewSlotPriority = -1; // priority cao nhất của slot MỚI HOÀN TOÀN
+
+        foreach (var kvp in found)
+        {
+            if (!slots.ContainsKey(kvp.Key))
+            {
+                slots[kvp.Key] = kvp.Value;
+                kvp.Value.SetActive(false);
+                hadChange = true;
+
+                // Ghi nhận priority của slot mới
+                var wt = kvp.Value.GetComponent<WeaponType>();
+                if (wt != null && wt.Priority > highestNewSlotPriority)
+                    highestNewSlotPriority = wt.Priority;
+
+                Debug.Log($"[Switch] Slot {kvp.Key} mới: {kvp.Value.name}");
+            }
+            // slot đã có (kể cả vừa replace) → bỏ qua hoàn toàn
+        }
+
+        // Slot bị mất
+        var lost = slots.Keys.Where(k => !found.ContainsKey(k)).ToList();
+        foreach (int k in lost)
+        {
+            slots.Remove(k);
+            hadChange = true;
+            Debug.Log($"[Switch] Slot {k} bị xóa.");
+
+            if (currentSlot == k)
+            {
+                currentSlot = -1;
+                SwitchToBestRemaining();
+                return;
+            }
+        }
+
+        // duplicate replace cũng tính là có change
+        if (!hadChange && grouped.Any(g => g.Count() > 1))
+            hadChange = true;
+
+        if (!hadChange) return;
+
+        // Auto-upgrade: chỉ khi slot MỚI HOÀN TOÀN có priority CAO HƠN đang cầm
+        if (highestNewSlotPriority > GetPriority(currentSlot))
+        {
+            // Tìm slot mới có priority cao nhất đó
+            int upgradeSlot = slots
+                .Where(kvp => {
+                    var wt = kvp.Value?.GetComponent<WeaponType>();
+                    return wt != null && wt.Priority == highestNewSlotPriority;
+                })
+                .Select(kvp => kvp.Key)
+                .FirstOrDefault();
+
+            if (upgradeSlot != 0)
+            {
+                Debug.Log($"[Switch] Auto-upgrade → slot {upgradeSlot}");
+                TrySwitchToSlot(upgradeSlot);
+            }
+        }
+    }
+
+    void RebuildSlots()
+    {
+        var allWeapons = weaponHolder.GetComponentsInChildren<WeaponType>(true).ToList();
+        var grouped = allWeapons.GroupBy(w => w.SlotIndex);
+        foreach (var group in grouped)
+        {
+            var list = group.ToList();
+            for (int i = 0; i < list.Count - 1; i++)
+                Destroy(list[i].gameObject);
+        }
+
+        slots.Clear();
+        currentSlot = -1;
+
+        foreach (var wt in weaponHolder.GetComponentsInChildren<WeaponType>(true))
+        {
+            if (!slots.ContainsKey(wt.SlotIndex))
+            {
+                slots[wt.SlotIndex] = wt.gameObject;
+                wt.gameObject.SetActive(false);
+            }
+        }
+    }
+
+    void TrySwitchToSlot(int slotIndex)
+    {
+        if (!slots.ContainsKey(slotIndex))
+        {
+            Debug.Log($"[Switch] Slot {slotIndex} trống.");
+            return;
+        }
+
+        if (currentSlot == slotIndex) return;
+
+        if (currentSlot != -1 && slots.TryGetValue(currentSlot, out var old) && old != null)
+            old.SetActive(false);
+
+        slots[slotIndex].SetActive(true);
+        currentSlot = slotIndex;
+
+        Debug.Log($"[Switch] Cầm slot {slotIndex}: {slots[slotIndex].name}");
+    }
+
+    void SwitchToBestRemaining()
+    {
+        if (slots.Count == 0) return;
+        int best = FindBestSlot();
+        if (best == -1) return;
+
+        slots[best].SetActive(true);
+        currentSlot = best;
+        Debug.Log($"[Switch] Fallback → slot {best}: {slots[best].name}");
+    }
+
+    int FindBestSlot()
+    {
+        if (slots.Count == 0) return -1;
+        return slots.Keys.OrderByDescending(k => GetPriority(k)).First();
+    }
+
+    int GetPriority(int slotIndex)
+    {
+        if (slotIndex == -1 || !slots.ContainsKey(slotIndex)) return 0;
+        var wt = slots[slotIndex]?.GetComponent<WeaponType>();
+        return wt != null ? wt.Priority : 0;
+    }
+
+    void EquipBestAvailable()
+    {
+        int best = FindBestSlot();
+        if (best != -1) TrySwitchToSlot(best);
+    }
+
+    public void ForceRefresh() => OnHolderChanged();
+}
